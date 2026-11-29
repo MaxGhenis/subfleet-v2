@@ -737,7 +737,12 @@ def card_lines(view: Mapping[str, Any] | None, *, compact: bool = False) -> list
 
     Cards and credits are shown from the last read that saw them, with that
     read's time when the latest one failed or listed no cards; nothing here is
-    ever redeemed.
+    ever redeemed. A refusal about the caller (`cards_readable` false) reads
+    "not readable outside Claude Code", never "no reset card" or "ineligible",
+    even beside a kept listing that held no card ("cards as listed <t>: none");
+    a card whose end passed after its last listing reads "use unknown", never
+    "ended unused"; and a card lost with its plan after reads that listed none
+    reads as lost only if it was not used since (D-CARDS-UA1).
     `compact` (what `status` prints) shows only the logins holding something
     that can be lost and counts the rest by status; `subfleet cards` shows all.
     """
@@ -759,9 +764,12 @@ def card_lines(view: Mapping[str, Any] | None, *, compact: bool = False) -> list
             tally: dict[str, int] = {}
             for row in rest:
                 grants = (row.get("cards") or {}).get("grants") or []
-                key = ("card used" if row.get("status") == "ok" and any(g.get("resets_left", 0) == 0 for g in grants)
-                       else "card ended unused" if row.get("status") == "ok" and grants
-                       else "nothing held" if row.get("status") == "ok" else str(row.get("status") or "unknown"))
+                ok = row.get("status") == "ok"
+                key = ("card ended (use unknown)" if ok and any(g.get("use_unknown") for g in grants)
+                       else "card used" if ok and any(g.get("resets_left", 0) == 0 for g in grants)
+                       else "card ended unused" if ok and grants
+                       else "cards not readable" if ok and row.get("cards_readable") is False
+                       else "nothing held" if ok else str(row.get("status") or "unknown"))
                 tally[key] = tally.get(key, 0) + 1
             others.append("  others: " + ", ".join(f"{count} {key}" for key, count in sorted(tally.items()))
                           + " (subfleet cards)")
@@ -785,23 +793,37 @@ def card_lines(view: Mapping[str, Any] | None, *, compact: bool = False) -> list
             unused = [grant for grant in grants if grant.get("resets_left", 0) > 0 and not grant.get("ended")]
             ended = [grant for grant in grants if grant.get("resets_left", 0) > 0 and grant.get("ended")]
             for grant in ended:
-                parts.append(f"reset card ended unused ({grant['id']}, ended {grant.get('ends_at')})")
+                if grant.get("use_unknown"):
+                    # Its end passed after the read that last listed it: nothing saw whether it was used.
+                    parts.append(f"reset card ({grant['id']}) ended {grant.get('ends_at')}, use unknown "
+                                 f"(not read since {account.get('cards_listed_at') or 'an unknown time'})")
+                else:
+                    parts.append(f"reset card ended unused ({grant['id']}, ended {grant.get('ends_at')})")
             for grant in unused:
                 note = ("usable now" if grant.get("usable_now")
                         else "paused" if grant.get("paused") else "not usable now")
                 parts.append(f"{grant['resets_left']} unused reset card ({grant['id']}), expires "
                              f"{grant.get('ends_at') or 'unknown'}, {note}"
                              + (", account at its limit" if cards.get("at_limit") else ""))
+            unlisted = account.get("cards_unlisted") or {}
+            # A kept listing beside a refusal about the caller is that listing's word, not today's.
+            unreadable = bool(unlisted) and account.get("cards_readable") is False
             # "No reset card" only when none is listed: a card that ended unused is one.
             if grants:
                 if not unused and not ended:
                     parts.append("reset card used")
+            elif cards and not cards.get("eligible") and account.get("cards_readable") is False:
+                # A refusal about the caller says nothing about the account's cards.
+                parts.append(f"reset cards not readable outside Claude Code (server: {cards.get('ineligible_reason')})")
             elif cards and not cards.get("eligible"):
                 parts.append(f"no reset card (ineligible: {cards.get('ineligible_reason') or 'unknown'})")
-            elif cards:
+            elif cards and not unreadable:
                 parts.append("no reset card")
-            unlisted = account.get("cards_unlisted") or {}
-            if unlisted:
+            if unreadable:
+                parts.append(f"cards as listed {unlisted.get('listed_at') or 'before'}{'' if grants else ': none'}; "
+                             f"not readable outside Claude Code since {unlisted.get('since') or unlisted.get('at')} "
+                             f"(server: {unlisted.get('ineligible_reason')})")
+            elif unlisted:
                 why = ("no cards block" if unlisted.get("missing")
                        else f"ineligible: {unlisted.get('ineligible_reason') or 'unknown'}")
                 parts.append(f"cards as listed {unlisted.get('listed_at') or 'before'}; "
@@ -814,7 +836,11 @@ def card_lines(view: Mapping[str, Any] | None, *, compact: bool = False) -> list
         if account.get("plan_ends_at"):
             parts.append(f"plan ends {account['plan_ends_at']} (declared)")
         for item in account.get("recently_lost") or []:
-            if item.get("grant"):
+            if item.get("grant") and item.get("use_unknown"):
+                # Seen after reads that listed none: nothing saw whether it was used since its last listing.
+                parts.append(f"reset card lost with the plan if not used since its last listing ({item['grant']}, "
+                             f"listed unused {item.get('listed_at') or 'before'}, seen {item.get('at')})")
+            elif item.get("grant"):
                 why = "with the plan" if item.get("reason") == "lapse" else "unused at its end"
                 parts.append(f"reset card lost {why} ({item['grant']}, seen {item.get('at')})")
             else:
